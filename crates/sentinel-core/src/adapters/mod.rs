@@ -51,3 +51,4 @@ pub mod wasm_spec;
 
 pub mod fee_bump;
 pub use fee_bump::{inspect_transaction_envelope, unwrap_fee_bump_envelope, InspectedEnvelope};
+mod events;

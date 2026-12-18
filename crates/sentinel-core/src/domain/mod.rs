@@ -133,3 +133,4 @@ pub use multisig::{
     required_cosigners, verify_bumper_authority, AccountSignerConfig, AccountThresholds,
     MultisigError, MultisigVerificationResult, SignerEntry,
 };
+pub mod events;
