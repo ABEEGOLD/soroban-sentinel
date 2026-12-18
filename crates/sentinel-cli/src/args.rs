@@ -37,7 +37,7 @@ pub enum Commands {
     Doctor(DoctorArgs),
     /// Measure the connection and response latency of a Soroban RPC endpoint
     TraceRoute(TraceRouteArgs),
-    /// Monitor one contract and notify configured incident providers
+    /// Monitor a contract or fleet and notify configured incident providers
     Watch(Box<WatchArgs>),
 
     /// Compare the cost of extending contract storage TTL across duration tiers
@@ -148,7 +148,15 @@ pub struct EstimateGasArgs {
 #[derive(Args)]
 pub struct WatchArgs {
     #[command(flatten)]
-    pub scan: ScanArgs,
+    pub scan: ScanOptions,
+    #[arg(required_unless_present = "config", conflicts_with = "config")]
+    pub contract_id: Option<String>,
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<std::path::PathBuf>,
+    #[arg(long,value_parser=clap::value_parser!(u64).range(1..))]
+    pub max_iterations: Option<u64>,
+    #[arg(long,value_parser=clap::value_parser!(u64).range(1..))]
+    pub max_consecutive_failures: Option<u64>,
     /// Seconds between scans
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
     pub interval: u64,
@@ -392,6 +400,19 @@ pub struct ScanArgs {
     #[arg(value_name = "CONTRACT_ID")]
     pub contract_id: String,
 
+    #[command(flatten)]
+    pub options: ScanOptions,
+}
+
+impl std::ops::Deref for ScanArgs {
+    type Target = ScanOptions;
+    fn deref(&self) -> &Self::Target {
+        &self.options
+    }
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ScanOptions {
     /// Custom Soroban RPC endpoint URL (overrides default network endpoint)
     #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
     pub rpc_url: Option<String>,
