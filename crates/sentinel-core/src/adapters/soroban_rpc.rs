@@ -459,12 +459,9 @@ impl SorobanRpcClient {
                 Err(error) if is_invalid_params(&error) && chunk.len() > 1 => {
                     self.bisect_chunk(chunk, &mut outcome).await?;
                 }
-                Err(error) if is_invalid_params(&error) => {
-                    outcome.isolated_keys.push(chunk[0].clone());
-                    outcome
-                        .warnings
-                        .push(format!("isolated invalid ledger key {}: {error}", chunk[0]));
-                }
+                // A single-key chunk has nothing to isolate: propagate the
+                // RPC error so callers still see the failure instead of an
+                // empty (archived-looking) result.
                 Err(error) => return Err(error),
             }
         }

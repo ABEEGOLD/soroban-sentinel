@@ -205,3 +205,17 @@ async fn test_successful_chunk_costs_no_extra_calls() {
     assert_eq!(outcome.probe_count, 0);
     assert_eq!(mock_server.received_requests().await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn test_single_key_invalid_params_propagates_error() {
+    // Bisection only applies to multi-key chunks: a lone key rejected with
+    // -32602 must surface as an RPC error, not an empty outcome.
+    let mock_server = bad_key_mock_server().await;
+    let client = SorobanRpcClient::new(mock_server.uri());
+    let keys = vec!["BAD_KEY".to_string()];
+    assert!(client
+        .get_ledger_entries_with_isolation(&keys)
+        .await
+        .is_err());
+    assert!(client.get_ledger_entries(&keys).await.is_err());
+}
