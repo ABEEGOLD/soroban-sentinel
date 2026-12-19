@@ -186,6 +186,149 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     }
 }
 
+/// Default `User-Agent` sent by [`SorobanRpcClient`]: `soroban-sentinel/<version>`.
+pub fn default_user_agent() -> String {
+    format!("soroban-sentinel/{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Per-request telemetry passed to an [`RpcClientConfig`] latency hook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpcRequestTelemetry {
+    /// JSON-RPC method name (or `batch` for batched calls).
+    pub method: String,
+    /// Wall-clock latency of the HTTP request (including retries).
+    pub elapsed: Duration,
+    /// HTTP status code, when a response was received.
+    pub status: Option<u16>,
+    /// Whether the request ultimately succeeded at the transport level.
+    pub success: bool,
+}
+
+/// Request-latency telemetry hook invoked after every RPC HTTP request.
+pub type RpcTelemetryHook = Arc<dyn Fn(&RpcRequestTelemetry) + Send + Sync>;
+
+/// HTTP transport configuration for [`SorobanRpcClient`]: `User-Agent`,
+/// custom headers, TCP/HTTP2 keepalive, and connection-pool tuning.
+#[derive(Clone)]
+pub struct RpcClientConfig {
+    /// Request timeout.
+    pub timeout: Duration,
+    /// Custom `User-Agent`; defaults to `soroban-sentinel/<version>`.
+    pub user_agent: Option<String>,
+    /// Extra headers sent with every request (e.g. enterprise proxy auth).
+    /// Values of auth-like headers are redacted in `Debug` output.
+    pub extra_headers: Vec<(String, String)>,
+    /// TCP keepalive interval.
+    pub tcp_keepalive: Option<Duration>,
+    /// HTTP/2 keepalive ping interval.
+    pub http2_keep_alive_interval: Option<Duration>,
+    /// HTTP/2 keepalive ping timeout.
+    pub http2_keep_alive_timeout: Option<Duration>,
+    /// How long idle pooled connections are kept.
+    pub pool_idle_timeout: Option<Duration>,
+    /// Maximum idle pooled connections per host.
+    pub pool_max_idle_per_host: Option<usize>,
+    /// Optional request-latency telemetry hook.
+    pub telemetry_hook: Option<RpcTelemetryHook>,
+}
+
+impl Default for RpcClientConfig {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(10),
+            user_agent: None,
+            extra_headers: Vec::new(),
+            tcp_keepalive: None,
+            http2_keep_alive_interval: None,
+            http2_keep_alive_timeout: None,
+            pool_idle_timeout: None,
+            pool_max_idle_per_host: None,
+            telemetry_hook: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for RpcClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let headers: Vec<(String, String)> = self
+            .extra_headers
+            .iter()
+            .map(|(name, value)| {
+                let lower = name.to_ascii_lowercase();
+                if lower.contains("auth") || lower.contains("token") || lower.contains("key") {
+                    (name.clone(), "<redacted>".to_string())
+                } else {
+                    (name.clone(), value.clone())
+                }
+            })
+            .collect();
+        f.debug_struct("RpcClientConfig")
+            .field("timeout", &self.timeout)
+            .field("user_agent", &self.user_agent)
+            .field("extra_headers", &headers)
+            .field("tcp_keepalive", &self.tcp_keepalive)
+            .field("http2_keep_alive_interval", &self.http2_keep_alive_interval)
+            .field("http2_keep_alive_timeout", &self.http2_keep_alive_timeout)
+            .field("pool_idle_timeout", &self.pool_idle_timeout)
+            .field("pool_max_idle_per_host", &self.pool_max_idle_per_host)
+            .field(
+                "telemetry_hook",
+                &self.telemetry_hook.as_ref().map(|_| "<hook>"),
+            )
+            .finish()
+    }
+}
+
+impl RpcClientConfig {
+    /// Build a validated `reqwest::Client` from this configuration.
+    fn build_http_client(&self) -> SentinelResult<reqwest::Client> {
+        let mut headers = reqwest::header::HeaderMap::new();
+        for (name, value) in &self.extra_headers {
+            let header_name =
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|e| {
+                    SentinelError::SerializationError(format!(
+                        "invalid RPC header name '{name}': {e}"
+                    ))
+                })?;
+            let header_value = reqwest::header::HeaderValue::from_str(value).map_err(|e| {
+                SentinelError::SerializationError(format!(
+                    "invalid RPC header value for '{name}': {e}"
+                ))
+            })?;
+            headers.insert(header_name, header_value);
+        }
+        let user_agent = self.user_agent.clone().unwrap_or_else(default_user_agent);
+        reqwest::header::HeaderValue::from_str(&user_agent).map_err(|e| {
+            SentinelError::SerializationError(format!("invalid RPC User-Agent: {e}"))
+        })?;
+        let mut builder = reqwest::Client::builder()
+            .timeout(self.timeout)
+            .redirect(reqwest::redirect::Policy::limited(3))
+            .gzip(true)
+            .zstd(true)
+            .user_agent(user_agent)
+            .default_headers(headers);
+        if let Some(keepalive) = self.tcp_keepalive {
+            builder = builder.tcp_keepalive(keepalive);
+        }
+        if let Some(interval) = self.http2_keep_alive_interval {
+            builder = builder.http2_keep_alive_interval(interval);
+        }
+        if let Some(timeout) = self.http2_keep_alive_timeout {
+            builder = builder.http2_keep_alive_timeout(timeout);
+        }
+        if let Some(idle) = self.pool_idle_timeout {
+            builder = builder.pool_idle_timeout(idle);
+        }
+        if let Some(max_idle) = self.pool_max_idle_per_host {
+            builder = builder.pool_max_idle_per_host(max_idle);
+        }
+        builder.build().map_err(|e| {
+            SentinelError::InvalidRpcUrl(format!("failed to build RPC HTTP client: {e}"))
+        })
+    }
+}
+
 /// Subset of a `simulateTransaction` JSON-RPC result used for fee caching.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -197,12 +340,22 @@ struct SimulateTransactionResult {
 }
 
 /// JSON-RPC 2.0 client for interacting with Soroban RPC nodes.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SorobanRpcClient {
     rpc_url: String,
     http_client: reqwest::Client,
     retry_policy: RetryPolicy,
     simulation_cache: Option<Arc<SimulationCache>>,
+    telemetry_hook: Option<RpcTelemetryHook>,
+}
+
+impl std::fmt::Debug for SorobanRpcClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SorobanRpcClient")
+            .field("rpc_url", &self.rpc_url)
+            .field("retry_policy", &self.retry_policy)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SorobanRpcClient {
@@ -213,31 +366,49 @@ impl SorobanRpcClient {
 
     /// Create a new `SorobanRpcClient` with a configurable request timeout.
     pub fn new_with_timeout(rpc_url: impl Into<String>, timeout: Duration) -> Self {
-        let http_client = reqwest::Client::builder()
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::limited(3))
-            .gzip(true)
-            .zstd(true)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let config = RpcClientConfig {
+            timeout,
+            ..RpcClientConfig::default()
+        };
+        let rpc_url = rpc_url.into();
+        Self::with_config(rpc_url.clone(), config).unwrap_or_else(|_| Self {
+            rpc_url,
+            http_client: reqwest::Client::new(),
+            retry_policy: RetryPolicy::default(),
+            simulation_cache: None,
+            telemetry_hook: None,
+        })
+    }
 
-        Self {
+    /// Create a `SorobanRpcClient` with full transport configuration
+    /// (keepalive, pool tuning, custom headers, telemetry hook).
+    ///
+    /// Returns [`SentinelError::SerializationError`] for invalid header
+    /// names/values or `User-Agent`, and [`SentinelError::InvalidRpcUrl`]
+    /// if the HTTP client cannot be built.
+    pub fn with_config(
+        rpc_url: impl Into<String>,
+        config: RpcClientConfig,
+    ) -> SentinelResult<Self> {
+        let http_client = config.build_http_client()?;
+        Ok(Self {
             rpc_url: rpc_url.into(),
             http_client,
             retry_policy: RetryPolicy::default(),
             simulation_cache: None,
-        }
+            telemetry_hook: config.telemetry_hook.clone(),
+        })
     }
 
     /// Set a custom request timeout.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.http_client = reqwest::Client::builder()
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::limited(3))
-            .gzip(true)
-            .zstd(true)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let config = RpcClientConfig {
+            timeout,
+            ..RpcClientConfig::default()
+        };
+        if let Ok(client) = config.build_http_client() {
+            self.http_client = client;
+        }
         self
     }
 
@@ -248,6 +419,7 @@ impl SorobanRpcClient {
             http_client,
             retry_policy: RetryPolicy::default(),
             simulation_cache: None,
+            telemetry_hook: None,
         }
     }
 
@@ -451,6 +623,42 @@ impl SorobanRpcClient {
         payload: &P,
         retryable: bool,
     ) -> SentinelResult<Vec<u8>> {
+        self.send_rpc_payload_labeled(payload, retryable, "rpc")
+            .await
+    }
+
+    async fn send_rpc_payload_labeled<P: Serialize + Sync + ?Sized>(
+        &self,
+        payload: &P,
+        retryable: bool,
+        method_label: &str,
+    ) -> SentinelResult<Vec<u8>> {
+        let started = std::time::Instant::now();
+        let result = self.send_rpc_payload_inner(payload, retryable).await;
+        if let Some(hook) = &self.telemetry_hook {
+            hook(&RpcRequestTelemetry {
+                method: method_label.to_string(),
+                elapsed: started.elapsed(),
+                status: match &result {
+                    Ok(_) => Some(200),
+                    Err(SentinelError::RpcResponseError { code, .. })
+                        if (100..600).contains(code) =>
+                    {
+                        Some(*code as u16)
+                    }
+                    Err(_) => None,
+                },
+                success: result.is_ok(),
+            });
+        }
+        result
+    }
+
+    async fn send_rpc_payload_inner<P: Serialize + Sync + ?Sized>(
+        &self,
+        payload: &P,
+        retryable: bool,
+    ) -> SentinelResult<Vec<u8>> {
         let mut attempt: u32 = 0;
         loop {
             attempt += 1;
@@ -547,7 +755,7 @@ impl SorobanRpcClient {
             params,
         };
         let body = self
-            .send_rpc_payload(&request_payload, method != "sendTransaction")
+            .send_rpc_payload_labeled(&request_payload, method != "sendTransaction", method)
             .await?;
         let rpc_response: JsonRpcResponse<R> = serde_json::from_slice(&body).map_err(|error| {
             SentinelError::SerializationError(format!("Failed to parse JSON-RPC response: {error}"))
@@ -751,7 +959,9 @@ async fn send_rpc_batch(
     client: &SorobanRpcClient,
     requests: &[JsonRpcRequest<GetLedgerEntriesParams<'_>>],
 ) -> SentinelResult<BTreeMap<u64, JsonRpcResponse<serde_json::Value>>> {
-    let body = client.send_rpc_payload(requests, true).await?;
+    let body = client
+        .send_rpc_payload_labeled(requests, true, "batch")
+        .await?;
     let batch: Vec<JsonRpcResponse<serde_json::Value>> =
         serde_json::from_slice(&body).map_err(|error| {
             SentinelError::SerializationError(format!(
