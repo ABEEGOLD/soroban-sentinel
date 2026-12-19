@@ -100,6 +100,7 @@ async fn main() {
         Commands::EstimateGas(args) => commands::run_estimate_gas(args).await,
         Commands::Trend(args) => commands::run_trend(args),
         Commands::Sac(args) => commands::run_sac(args).await,
+        Commands::Deps(args) => commands::run_deps(args).await,
     };
 
     // Flush buffered spans/metrics before exiting, since `process::exit`

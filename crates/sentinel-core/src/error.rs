@@ -27,6 +27,9 @@ pub enum SentinelError {
     #[error("Invalid threshold configuration: {0}")]
     InvalidThresholdConfig(String),
 
+    #[error("Invalid argument: {0}")]
+    InvalidArgument(String),
+
     #[error("Invalid signed transaction envelope: {0}")]
     InvalidTransactionEnvelope(String),
 
