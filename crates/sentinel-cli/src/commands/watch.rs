@@ -1,6 +1,8 @@
 use std::{collections::HashMap, time::Duration};
 
-use sentinel_core::{AlertMinLevel, RiskLevel, StorageEntry, TTLReport};
+use sentinel_core::{
+    AlertMinLevel, HysteresisFilter, HysteresisSnapshot, RiskLevel, StorageEntry, TTLReport,
+};
 
 use crate::{
     adapters::{
@@ -15,7 +17,7 @@ use crate::{
         incident::{dedup_key, IncidentDispatcher, Provider},
     },
     args::WatchArgs,
-    commands::{scan::prepare_scan, EXIT_INVALID_ARGS},
+    commands::{scan::prepare_scan, EXIT_INVALID_ARGS, EXIT_OK},
     formatters::{render_json, render_text_with_options},
 };
 
@@ -126,6 +128,63 @@ pub async fn dispatch_telegram_report(
     } else {
         Err(errors.join(", "))
     }
+}
+
+/// Load persisted hysteresis state. A missing file means fresh state; a
+/// corrupted or unsupported-version file warns and also starts fresh.
+pub fn load_hysteresis_state(path: &std::path::Path) -> HysteresisFilter {
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return HysteresisFilter::new()
+        }
+        Err(error) => {
+            eprintln!(
+                "Warning: could not read watch state file {}: {error}; starting fresh",
+                path.display()
+            );
+            return HysteresisFilter::new();
+        }
+    };
+    match serde_json::from_str::<HysteresisSnapshot>(&contents)
+        .map_err(|e| e.to_string())
+        .and_then(HysteresisFilter::from_snapshot)
+    {
+        Ok(filter) => filter,
+        Err(error) => {
+            eprintln!(
+                "Warning: corrupted watch state file {}: {error}; starting fresh",
+                path.display()
+            );
+            HysteresisFilter::new()
+        }
+    }
+}
+
+/// Persist hysteresis state atomically: write a temp file in the same
+/// directory, then rename over the target.
+pub fn save_hysteresis_state(
+    path: &std::path::Path,
+    filter: &HysteresisFilter,
+) -> std::io::Result<()> {
+    let snapshot = filter.snapshot();
+    let json = serde_json::to_string_pretty(&snapshot)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    let tmp = match dir {
+        Some(dir) => dir.join(format!(
+            ".{}.tmp-{}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id()
+        )),
+        None => std::path::PathBuf::from(format!(
+            ".{}.tmp-{}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id()
+        )),
+    };
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)
 }
 
 pub async fn run_watch(args: WatchArgs) -> i32 {
@@ -262,7 +321,16 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
                 return EXIT_INVALID_ARGS;
             }
         };
-    let mut telegram_reported: HashMap<String, RiskLevel> = HashMap::new();
+    let mut hysteresis = match &args.state_file {
+        Some(path) => load_hysteresis_state(path),
+        None => HysteresisFilter::new(),
+    };
+    let mut telegram_reported: HashMap<String, RiskLevel> = hysteresis
+        .reported
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    let mut iteration: u64 = 0;
 
     let mut iterations = 0;
     let mut failures = 0;
@@ -378,6 +446,71 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
                         }
                         summary
                             .push(serde_json::json!({"contract_id":id,"error":error.to_string()}));
+        iteration += 1;
+        match usecase.execute_with_keys(request.clone()).await {
+            Ok((report, keys)) => {
+                let output = if format == "json" {
+                    render_json(&report)
+                } else {
+                    Ok(render_text_with_options(&report, args.scan.no_color))
+                };
+                match output {
+                    Ok(output) => println!("{output}"),
+                    Err(error) => eprintln!("Watch report failed: {error}"),
+                }
+                // With persisted state, an already-reported breach must not
+                // re-fire alerts after a restart.
+                let has_new_alert = report.entries.iter().zip(&keys).any(|(entry, key)| {
+                    entry.status != RiskLevel::Ok
+                        && !hysteresis.already_reported(
+                            &dedup_key(&report.network, &report.contract_id, key),
+                            entry.status,
+                        )
+                });
+                let dispatch_alerts = args.state_file.is_none() || has_new_alert;
+                if dispatch_alerts {
+                    for dispatcher in &mut dispatchers {
+                        if let Err(error) = dispatcher.observe(&report, &keys).await {
+                            eprintln!("Watch notification failed: {error}");
+                        }
+                    }
+                    if let Some(dd) = datadog.as_mut() {
+                        if let Err(error) = dd.observe(&report).await {
+                            eprintln!("Datadog notification failed: {error}");
+                        }
+                    }
+                    if let Some(dispatcher) = mattermost_dispatcher.as_ref() {
+                        if let Err(error) = dispatcher.dispatch(&report).await {
+                            eprintln!("Watch Mattermost notification failed: {error}");
+                        }
+                    }
+                    if let Some(dispatcher) = &telegram_dispatcher {
+                        if let Err(error) = dispatch_telegram_report(
+                            dispatcher,
+                            &report,
+                            &keys,
+                            &mut telegram_reported,
+                        )
+                        .await
+                        {
+                            eprintln!("Watch Telegram notification failed: {error}");
+                        }
+                    }
+                    if let Some(teams) = teams.as_mut() {
+                        if let Err(error) = teams.observe(&report).await {
+                            eprintln!("Teams notification failed: {error}");
+                        }
+                    }
+                }
+                for (entry, key) in report.entries.iter().zip(&keys) {
+                    hysteresis.observe(
+                        &dedup_key(&report.network, &report.contract_id, key),
+                        entry.status,
+                    );
+                }
+                if let Some(path) = &args.state_file {
+                    if let Err(error) = save_hysteresis_state(path, &hysteresis) {
+                        eprintln!("Warning: could not persist watch state: {error}");
                     }
                 }
             }
@@ -398,6 +531,9 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
             } else {
                 super::EXIT_RPC_FAILURE
             };
+        }
+        if args.max_iterations.is_some_and(|max| iteration >= max) {
+            return EXIT_OK;
         }
         tokio::time::sleep(Duration::from_secs(args.interval)).await;
     }
