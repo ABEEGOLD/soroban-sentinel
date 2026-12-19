@@ -59,4 +59,5 @@ pub use health_matrix::run_health_matrix;
 pub mod top_consumers;
 pub use top_consumers::run_top_consumers;
 pub mod trend;
+pub mod velocity;
 pub use trend::run_trend;
