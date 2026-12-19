@@ -91,6 +91,32 @@ pub enum Commands {
 
     /// Analyze historical scan snapshots to project TTL decay and threshold crossings
     Trend(TrendArgs),
+
+    /// Inspect a Stellar Asset Contract's instance metadata, admin, and holder/allowance TTLs
+    Sac(SacArgs),
+}
+
+/// Command-line arguments for `sentinel sac`.
+#[derive(Args, Debug, Clone)]
+pub struct SacArgs {
+    /// Stellar Asset Contract address (C... Strkey format)
+    #[arg(value_name = "CONTRACT_ID")]
+    pub contract_id: String,
+    /// Holder address (G.../C...) whose balance entry TTL to inspect (repeatable)
+    #[arg(long = "holder", value_name = "ADDR")]
+    pub holder: Vec<String>,
+    /// Allowance pair FROM:SPENDER whose allowance entry TTL to inspect (repeatable)
+    #[arg(long = "allowance", value_name = "FROM:SPENDER")]
+    pub allowance: Vec<String>,
+    /// Target Stellar network: "testnet", "mainnet", "futurenet", or "local"
+    #[arg(long, default_value = "testnet", value_name = "NETWORK")]
+    pub network: String,
+    /// Custom Soroban RPC endpoint URL (overrides default network endpoint)
+    #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
+    pub rpc_url: Option<String>,
+    /// Output format: text or json
+    #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+    pub format: String,
 }
 
 /// Command-line arguments for `sentinel generate-docker`.

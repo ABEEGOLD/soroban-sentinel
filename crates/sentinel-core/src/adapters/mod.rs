@@ -37,11 +37,12 @@ pub use webhook::WebhookAlertNotifier;
 pub use xdr_keys::{
     derive_contract_code_key, derive_contract_data_entry_size_config_key,
     derive_contract_instance_key, derive_persistent_key_from_scval, derive_persistent_symbol_key,
-    derive_persistent_xdr_key, derive_sac_allowance_key, derive_sac_balance_key,
-    derive_state_archival_config_key, derive_temporary_key_from_scval, derive_temporary_symbol_key,
-    extract_instance_storage_breakdown, extract_sac_asset_info,
-    extract_wasm_hash_from_instance_entry, parse_contract_id, safe_xdr_limits, summarize_scval,
-    KeyPatternMatcher, XDR_MAX_BYTE_LENGTH, XDR_MAX_RECURSION_DEPTH,
+    derive_persistent_xdr_key, derive_sac_admin_key, derive_sac_allowance_key,
+    derive_sac_balance_key, derive_state_archival_config_key, derive_temporary_key_from_scval,
+    derive_temporary_symbol_key, extract_instance_storage_breakdown, extract_sac_admin_address,
+    extract_sac_asset_info, extract_wasm_hash_from_instance_entry, parse_contract_id,
+    safe_xdr_limits, summarize_scval, KeyPatternMatcher, XDR_MAX_BYTE_LENGTH,
+    XDR_MAX_RECURSION_DEPTH,
 };
 
 #[cfg(feature = "fuzzing")]
