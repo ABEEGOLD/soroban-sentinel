@@ -23,6 +23,32 @@ pub const MAX_KEYS_PER_REQUEST: usize = 200;
 /// Maximum number of JSON-RPC calls sent in one HTTP batch.
 pub const MAX_BATCH_REQUESTS: usize = 20;
 
+/// JSON-RPC error code returned when a request parameter (e.g. a ledger key) is invalid.
+pub const INVALID_PARAMS_ERROR_CODE: i64 = -32602;
+
+/// Maximum number of extra probe requests a single `get_ledger_entries` call may
+/// spend bisecting chunks that failed with `-32602`. Bounds request amplification
+/// when many keys in a large batch are malformed.
+pub const MAX_BISECTION_PROBES: usize = 64;
+
+/// Outcome of a `get_ledger_entries` call with partial-failure isolation.
+///
+/// Valid entries are preserved even when some keys were rejected by the RPC
+/// node with `-32602`; the offending keys are reported in `isolated_keys`
+/// instead of failing the whole batch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LedgerBatchOutcome {
+    /// Entries successfully returned for valid keys.
+    pub entries: Vec<RawLedgerEntry>,
+    /// Keys isolated as individually invalid (or left unresolved when the
+    /// probe bound was reached).
+    pub isolated_keys: Vec<String>,
+    /// Human-readable diagnostics for isolated keys / exhausted probe budget.
+    pub warnings: Vec<String>,
+    /// Number of extra bisection probe requests spent isolating bad keys.
+    pub probe_count: usize,
+}
+
 /// Default maximum retry attempts for transient errors (HTTP 429 / 503).
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
 
@@ -239,6 +265,86 @@ impl SorobanRpcClient {
     /// Returns the active retry policy.
     pub fn retry_policy(&self) -> &RetryPolicy {
         &self.retry_policy
+    }
+
+    /// Fetch ledger entries, isolating keys the RPC node rejects with
+    /// JSON-RPC `-32602` (invalid params) via bounded binary-split probing.
+    ///
+    /// Successful chunks and transient HTTP 429/503 retries cost zero extra
+    /// RPC calls: probing only starts after a multi-key chunk fails with
+    /// `-32602`, and total probes are capped at [`MAX_BISECTION_PROBES`].
+    pub async fn get_ledger_entries_with_isolation(
+        &self,
+        keys_xdr_base64: &[String],
+    ) -> SentinelResult<LedgerBatchOutcome> {
+        let mut outcome = LedgerBatchOutcome::default();
+        if keys_xdr_base64.is_empty() {
+            return Ok(outcome);
+        }
+        for chunk in keys_xdr_base64.chunks(MAX_KEYS_PER_REQUEST) {
+            match get_ledger_entries_chunk(self, chunk).await {
+                Ok(entries) => outcome.entries.extend(entries),
+                Err(error) if is_invalid_params(&error) && chunk.len() > 1 => {
+                    self.bisect_chunk(chunk, &mut outcome).await?;
+                }
+                Err(error) if is_invalid_params(&error) => {
+                    outcome.isolated_keys.push(chunk[0].clone());
+                    outcome
+                        .warnings
+                        .push(format!("isolated invalid ledger key {}: {error}", chunk[0]));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Iteratively binary-split a chunk that failed with `-32602`, keeping
+    /// entries from valid sub-chunks and isolating single offending keys.
+    async fn bisect_chunk(
+        &self,
+        chunk: &[String],
+        outcome: &mut LedgerBatchOutcome,
+    ) -> SentinelResult<()> {
+        // FIFO queue of [start, end) ranges keeps entries in key order.
+        let mut queue: std::collections::VecDeque<(usize, usize)> =
+            std::collections::VecDeque::new();
+        let mid = chunk.len() / 2;
+        queue.push_back((0, mid));
+        queue.push_back((mid, chunk.len()));
+        while let Some((start, end)) = queue.pop_front() {
+            if outcome.probe_count >= MAX_BISECTION_PROBES {
+                outcome.warnings.push(format!(
+                    "bisection probe bound ({MAX_BISECTION_PROBES}) reached; {} key(s) left unresolved",
+                    end - start
+                        + queue.iter().map(|(s, e)| e - s).sum::<usize>()
+                ));
+                outcome.isolated_keys.extend_from_slice(&chunk[start..end]);
+                for (s, e) in queue.drain(..) {
+                    outcome.isolated_keys.extend_from_slice(&chunk[s..e]);
+                }
+                break;
+            }
+            outcome.probe_count += 1;
+            match get_ledger_entries_chunk(self, &chunk[start..end]).await {
+                Ok(entries) => outcome.entries.extend(entries),
+                Err(error) if is_invalid_params(&error) => {
+                    if end - start == 1 {
+                        outcome.isolated_keys.push(chunk[start].clone());
+                        outcome.warnings.push(format!(
+                            "isolated invalid ledger key {}: {error}",
+                            chunk[start]
+                        ));
+                    } else {
+                        let mid = start + (end - start) / 2;
+                        queue.push_front((mid, end));
+                        queue.push_front((start, mid));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     pub async fn get_health(&self) -> SentinelResult<crate::ports::reader::RpcHealth> {
@@ -485,7 +591,11 @@ impl LedgerReader for SorobanRpcClient {
 
         let chunks: Vec<&[String]> = keys_xdr_base64.chunks(MAX_KEYS_PER_REQUEST).collect();
         if chunks.len() == 1 {
-            return get_ledger_entries_chunk(self, chunks[0]).await;
+            let outcome = self.get_ledger_entries_with_isolation(chunks[0]).await?;
+            for warning in &outcome.warnings {
+                tracing::warn!("{warning}");
+            }
+            return Ok(outcome.entries);
         }
 
         let mut all_entries = Vec::new();
@@ -509,12 +619,28 @@ impl LedgerReader for SorobanRpcClient {
                     continue;
                 };
                 if let Some(error) = response.error {
-                    tracing::warn!(
-                        rpc.request_id = id,
-                        rpc.error_code = error.code,
-                        rpc.error_message = %error.message,
-                        "getLedgerEntries batch item failed"
-                    );
+                    if error.code == INVALID_PARAMS_ERROR_CODE {
+                        // Isolate the offending key(s) in this chunk instead
+                        // of dropping every valid entry in it.
+                        let chunk = batch[id - first_id];
+                        let mut outcome = LedgerBatchOutcome::default();
+                        if chunk.len() == 1 {
+                            outcome.isolated_keys.push(chunk[0].clone());
+                        } else {
+                            self.bisect_chunk(chunk, &mut outcome).await?;
+                        }
+                        for warning in &outcome.warnings {
+                            tracing::warn!("{warning}");
+                        }
+                        all_entries.extend(outcome.entries);
+                    } else {
+                        tracing::warn!(
+                            rpc.request_id = id,
+                            rpc.error_code = error.code,
+                            rpc.error_message = %error.message,
+                            "getLedgerEntries batch item failed"
+                        );
+                    }
                     continue;
                 }
                 let Some(result) = response.result else {
@@ -597,6 +723,13 @@ impl LedgerReader for SorobanRpcClient {
             Ok(Some(samples))
         }
     }
+}
+
+fn is_invalid_params(error: &SentinelError) -> bool {
+    matches!(
+        error,
+        SentinelError::RpcResponseError { code, .. } if *code == INVALID_PARAMS_ERROR_CODE
+    )
 }
 
 async fn get_ledger_entries_chunk(
