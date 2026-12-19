@@ -23,6 +23,8 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// Inspect recent contract lifecycle events
+    Events(EventsArgs),
     /// Scan a contract and inspect storage entry TTL status and expiry risk
     Scan(Box<ScanArgs>),
     /// Model the expiration timeline of storage entries that will not be renewed
@@ -1196,4 +1198,20 @@ pub struct HealthMatrixArgs {
     pub rent_fee_per_kib: Option<u64>,
     #[arg(long, requires = "rent_fee_per_kib", value_parser = clap::value_parser!(u64).range(1..))]
     pub rent_denominator: Option<u64>,
+}
+
+#[derive(Args, Debug)]
+pub struct EventsArgs {
+    pub contract_id: String,
+    /// First ledger to include (defaults to the latest 100 ledgers)
+    #[arg(long,value_parser=clap::value_parser!(u32).range(1..))]
+    pub start_ledger: Option<u32>,
+    #[arg(long,default_value="all",value_parser=["all","ttl-extension","archived","restored"])]
+    pub kind: String,
+    #[arg(long,default_value="text",value_parser=["text","json","ndjson"])]
+    pub format: String,
+    #[arg(long, env = "SOROBAN_RPC_URL")]
+    pub rpc_url: Option<String>,
+    #[arg(long, default_value = "testnet")]
+    pub network: String,
 }
