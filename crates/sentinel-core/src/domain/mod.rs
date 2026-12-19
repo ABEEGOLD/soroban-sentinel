@@ -16,6 +16,7 @@ pub mod fee_bump;
 pub mod footprint;
 pub mod footprint_fees;
 pub mod histogram;
+pub mod hysteresis;
 pub mod init_footprint;
 pub mod key_pattern;
 pub mod multisig;
@@ -128,6 +129,7 @@ pub use durability_migration::{
 };
 pub use grace_period::{calculate_grace_window, GracePeriodStatus, NetworkConfig};
 pub use histogram::{ExpirationBucket, ExpirationHistogram, HistogramBucket};
+pub use hysteresis::{HysteresisFilter, HysteresisSnapshot, HYSTERESIS_STATE_VERSION};
 pub use init_footprint::{predict_initial_footprint, InitialFootprintEstimate};
 pub use multisig::{
     required_cosigners, verify_bumper_authority, AccountSignerConfig, AccountThresholds,

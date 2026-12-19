@@ -219,6 +219,12 @@ pub struct WatchArgs {
     #[arg(long, default_value = "datadoghq.com", value_name = "SITE",
           value_parser = ["datadoghq.com", "datadoghq.eu"])]
     pub datadog_site: String,
+    /// Persist alert/hysteresis state to this file across restarts (atomic writes)
+    #[arg(long = "state-file", value_name = "PATH")]
+    pub state_file: Option<std::path::PathBuf>,
+    /// Stop after this many watch iterations (default: run forever)
+    #[arg(long = "max-iterations", value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    pub max_iterations: Option<u64>,
     /// Microsoft Teams incoming webhook URL for Adaptive Card alerts
     #[arg(
         long = "alert-teams",
