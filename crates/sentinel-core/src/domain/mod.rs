@@ -8,6 +8,7 @@ pub mod burn_rate;
 pub(crate) mod cache;
 pub mod cold_storage;
 pub mod compare;
+pub mod consensus_velocity;
 pub mod debt;
 pub mod durability_migration;
 pub mod entry;
@@ -55,6 +56,9 @@ pub use cache::{footprint_cache_key, SimulationCache, SimulationCacheEntry, Simu
 pub use compare::{
     compare_reports, BaselineDiff, BaselineDiffSummary, BaselineEntrySnapshot, BaselineSnapshot,
     ChangeCategory, EntryDiff, MAX_BASELINE_FILE_BYTES,
+};
+pub use consensus_velocity::{
+    ConsensusRoundSample, ConsensusVelocityEstimator, EstimationError, FALLBACK_VELOCITY_SECONDS,
 };
 pub use debt::{RentDebt, RentDebtCalculator};
 pub use entry::{Durability, EntryType, InstanceStorageBreakdown, SacAssetInfo, StorageEntry};

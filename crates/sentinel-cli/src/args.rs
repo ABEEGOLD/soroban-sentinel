@@ -150,6 +150,12 @@ pub struct DoctorArgs {
     /// Disable ANSI color codes in text output (also honored via the NO_COLOR environment variable)
     #[arg(long = "no-color")]
     pub no_color: bool,
+    /// Output format: "text" (human-readable table) or "json" (structured check results)
+    #[arg(long, default_value = "text", value_parser = ["text", "json"], value_name = "FORMAT")]
+    pub format: String,
+    /// Print actionable remediation suggestions for failed checks
+    #[arg(long = "fix-suggestions")]
+    pub fix_suggestions: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -264,6 +270,9 @@ pub struct ForecastArgs {
     pub key_xdr: Vec<String>,
     #[arg(long = "key-expr", value_name = "EXPR")]
     pub key_expr: Vec<String>,
+    /// Estimate ledger close velocity from recent getLedgers samples
+    #[arg(long = "dynamic-velocity")]
+    pub dynamic_velocity: bool,
 }
 
 /// Command-line arguments for `sentinel init`.
@@ -873,6 +882,10 @@ pub struct NetworkArgs {
 
     #[arg(long, default_value = "text", value_parser = ["text", "json"])]
     pub format: String,
+
+    /// Estimate ledger close velocity from recent getLedgers samples
+    #[arg(long = "dynamic-velocity")]
+    pub dynamic_velocity: bool,
 }
 
 /// Command-line arguments for `sentinel install-service`.
