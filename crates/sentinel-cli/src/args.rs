@@ -1230,6 +1230,19 @@ pub struct HealthMatrixArgs {
     pub rent_fee_per_kib: Option<u64>,
     #[arg(long, requires = "rent_fee_per_kib", value_parser = clap::value_parser!(u64).range(1..))]
     pub rent_denominator: Option<u64>,
+    /// Output format.
+    #[arg(long, default_value = "text", value_parser = ["text", "json", "markdown", "csv"])]
+    pub format: String,
+    /// Prior `health-matrix --format json` report to diff scores against.
+    #[arg(long, value_name = "PATH")]
+    pub baseline: Option<std::path::PathBuf>,
+    /// Exit with code 2 when a contract score drops or a contract is
+    /// removed compared to `--baseline` (an RPC failure still exits 11).
+    #[arg(long, requires = "baseline")]
+    pub fail_on_regression: bool,
+    /// Write the report to this file instead of stdout (overwritten).
+    #[arg(long, value_name = "PATH")]
+    pub output: Option<std::path::PathBuf>,
 }
 
 #[derive(Args, Debug)]
