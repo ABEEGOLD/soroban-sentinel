@@ -618,15 +618,6 @@ impl SorobanRpcClient {
         Ok(entry)
     }
 
-    async fn send_rpc_payload<P: Serialize + Sync + ?Sized>(
-        &self,
-        payload: &P,
-        retryable: bool,
-    ) -> SentinelResult<Vec<u8>> {
-        self.send_rpc_payload_labeled(payload, retryable, "rpc")
-            .await
-    }
-
     async fn send_rpc_payload_labeled<P: Serialize + Sync + ?Sized>(
         &self,
         payload: &P,
