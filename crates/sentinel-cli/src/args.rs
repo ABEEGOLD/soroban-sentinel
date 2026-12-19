@@ -96,6 +96,38 @@ pub enum Commands {
 
     /// Inspect a Stellar Asset Contract's instance metadata, admin, and holder/allowance TTLs
     Sac(SacArgs),
+
+    /// Discover a contract's dependency graph from ContractInstance storage references
+    Deps(DepsArgs),
+}
+
+/// Command-line arguments for `sentinel deps`.
+#[derive(Args, Debug, Clone)]
+pub struct DepsArgs {
+    /// Root contract address (C... Strkey format)
+    #[arg(value_name = "CONTRACT_ID")]
+    pub contract_id: String,
+    /// Maximum dependency hops to traverse from the root (1-5)
+    #[arg(long, default_value_t = sentinel_core::usecases::DEFAULT_DEPS_DEPTH, value_name = "N")]
+    pub depth: u32,
+    /// Target Stellar network: "testnet", "mainnet", "futurenet", or "local"
+    #[arg(long, default_value = "testnet", value_name = "NETWORK")]
+    pub network: String,
+    /// Custom Soroban RPC endpoint URL (overrides default network endpoint)
+    #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
+    pub rpc_url: Option<String>,
+    /// Output format: text, json, mermaid, or dot
+    #[arg(long, default_value = "text", value_parser = ["text", "json", "mermaid", "dot"])]
+    pub format: String,
+    /// Skip per-node TTL risk classification (and the latest-ledger lookup)
+    #[arg(long = "no-ttl-risk")]
+    pub no_ttl_risk: bool,
+    /// Warning threshold in ledgers used to classify TTL risk
+    #[arg(long, default_value_t = 120960, value_name = "LEDGERS")]
+    pub warning_threshold: u32,
+    /// Critical threshold in ledgers used to classify TTL risk
+    #[arg(long, value_name = "LEDGERS")]
+    pub critical_threshold: Option<u32>,
 }
 
 /// Command-line arguments for `sentinel sac`.
@@ -1198,6 +1230,19 @@ pub struct HealthMatrixArgs {
     pub rent_fee_per_kib: Option<u64>,
     #[arg(long, requires = "rent_fee_per_kib", value_parser = clap::value_parser!(u64).range(1..))]
     pub rent_denominator: Option<u64>,
+    /// Output format.
+    #[arg(long, default_value = "text", value_parser = ["text", "json", "markdown", "csv"])]
+    pub format: String,
+    /// Prior `health-matrix --format json` report to diff scores against.
+    #[arg(long, value_name = "PATH")]
+    pub baseline: Option<std::path::PathBuf>,
+    /// Exit with code 2 when a contract score drops or a contract is
+    /// removed compared to `--baseline` (an RPC failure still exits 11).
+    #[arg(long, requires = "baseline")]
+    pub fail_on_regression: bool,
+    /// Write the report to this file instead of stdout (overwritten).
+    #[arg(long, value_name = "PATH")]
+    pub output: Option<std::path::PathBuf>,
 }
 
 #[derive(Args, Debug)]
