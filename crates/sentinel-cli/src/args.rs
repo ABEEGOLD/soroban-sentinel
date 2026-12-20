@@ -37,6 +37,8 @@ pub enum Commands {
     TopConsumers(TopConsumersArgs),
     /// Check Soroban RPC connectivity, network identity, and protocol support
     Doctor(DoctorArgs),
+    /// Validate a contract or fleet manifest and its RPC endpoint without scanning
+    DryRun(DryRunArgs),
     /// Measure the connection and response latency of a Soroban RPC endpoint
     TraceRoute(TraceRouteArgs),
     /// Monitor a contract or fleet and notify configured incident providers
@@ -171,6 +173,34 @@ pub struct TraceRouteArgs {
     /// Disable ANSI color codes in terminal output
     #[arg(long)]
     pub no_color: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct DryRunArgs {
+    /// Contract ID to validate
+    #[arg(
+        value_name = "CONTRACT_ID",
+        required_unless_present = "config",
+        conflicts_with = "config"
+    )]
+    pub contract_id: Option<String>,
+    /// Validate every contract in a sentinel.toml manifest
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<std::path::PathBuf>,
+    #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
+    pub rpc_url: Option<String>,
+    /// Network for a single contract; a manifest sets its own
+    #[arg(long, default_value = "testnet", value_name = "NETWORK", conflicts_with = "config")]
+    pub network: String,
+    /// Persistent symbol key to validate (repeatable)
+    #[arg(long = "key", value_name = "SYMBOL", conflicts_with = "config")]
+    pub key: Vec<String>,
+    /// Base64 ScVal key to validate (repeatable)
+    #[arg(long = "key-xdr", value_name = "BASE64_XDR", conflicts_with = "config")]
+    pub key_xdr: Vec<String>,
+    /// Output format
+    #[arg(long, default_value = "text", value_parser = ["text", "json"], value_name = "FORMAT")]
+    pub format: String,
 }
 
 #[derive(Args, Debug)]
