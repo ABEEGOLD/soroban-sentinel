@@ -298,8 +298,17 @@ pub fn extract_sac_admin_address(entry_xdr_base64: &str) -> SentinelResult<Optio
     Ok(None)
 }
 
+/// Deepest `Vec`/`Map` nesting that `summarize_scval` expands.
+const MAX_SUMMARY_DEPTH: usize = 32;
+
 /// Produces a human-readable summary of an `ScVal` key.
+///
+/// Containers nested deeper than 32 levels are shown as `...`.
 pub fn summarize_scval(scval: &ScVal) -> String {
+    summarize_scval_at(scval, 0)
+}
+
+fn summarize_scval_at(scval: &ScVal, depth: usize) -> String {
     match scval {
         ScVal::Symbol(sym) => sym.0.to_string(),
         ScVal::String(s) => s.0.to_string(),
@@ -307,6 +316,8 @@ pub fn summarize_scval(scval: &ScVal) -> String {
         ScVal::I32(n) => n.to_string(),
         ScVal::U64(n) => n.to_string(),
         ScVal::I64(n) => n.to_string(),
+        ScVal::U128(n) => ((u128::from(n.hi) << 64) | u128::from(n.lo)).to_string(),
+        ScVal::I128(n) => ((i128::from(n.hi) << 64) | i128::from(n.lo)).to_string(),
         ScVal::Bool(b) => b.to_string(),
         ScVal::Address(addr) => match addr {
             ScAddress::Account(acc) => {
@@ -315,15 +326,28 @@ pub fn summarize_scval(scval: &ScVal) -> String {
             }
             ScAddress::Contract(Hash(hash)) => stellar_strkey::Contract(*hash).to_string(),
         },
+        ScVal::Vec(Some(_)) | ScVal::Map(Some(_)) if depth >= MAX_SUMMARY_DEPTH => {
+            "...".to_string()
+        }
         ScVal::Vec(Some(vec)) => {
-            let items: Vec<String> = vec.0.iter().map(summarize_scval).collect();
+            let items: Vec<String> = vec
+                .0
+                .iter()
+                .map(|item| summarize_scval_at(item, depth + 1))
+                .collect();
             format!("[{}]", items.join(", "))
         }
         ScVal::Map(Some(map)) => {
             let entries: Vec<String> = map
                 .0
                 .iter()
-                .map(|e| format!("{}: {}", summarize_scval(&e.key), summarize_scval(&e.val)))
+                .map(|e| {
+                    format!(
+                        "{}: {}",
+                        summarize_scval_at(&e.key, depth + 1),
+                        summarize_scval_at(&e.val, depth + 1)
+                    )
+                })
                 .collect();
             format!("{{{}}}", entries.join(", "))
         }
@@ -728,6 +752,38 @@ impl KeyPatternMatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summarize_scval_formats_128_bit_integers() {
+        let max = ScVal::U128(stellar_xdr::curr::UInt128Parts {
+            hi: u64::MAX,
+            lo: u64::MAX,
+        });
+        assert_eq!(summarize_scval(&max), u128::MAX.to_string());
+
+        let minus_one = ScVal::I128(stellar_xdr::curr::Int128Parts {
+            hi: -1,
+            lo: u64::MAX,
+        });
+        assert_eq!(summarize_scval(&minus_one), "-1");
+    }
+
+    #[test]
+    fn summarize_scval_bounds_nesting_depth() {
+        let nest = |levels: usize| {
+            (0..levels).fold(ScVal::U32(1), |inner, _| {
+                ScVal::Vec(Some(ScVec(vec![inner].try_into().expect("one item"))))
+            })
+        };
+        assert_eq!(
+            summarize_scval(&nest(32)),
+            format!("{}1{}", "[".repeat(32), "]".repeat(32))
+        );
+        assert_eq!(
+            summarize_scval(&nest(40)),
+            format!("{}...{}", "[".repeat(32), "]".repeat(32))
+        );
+    }
 
     #[test]
     fn test_parse_contract_id_valid() {
