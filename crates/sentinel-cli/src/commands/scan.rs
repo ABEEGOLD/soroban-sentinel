@@ -22,8 +22,8 @@ use crate::args::ScanArgs;
 #[cfg(feature = "parquet")]
 use crate::formatters::render_parquet;
 use crate::formatters::{
-    render_csv, render_json_with_diff, render_markdown, render_ndjson, render_sarif,
-    render_text_with_diff_and_options,
+    render_csv, render_html, render_json_with_diff, render_markdown, render_ndjson,
+    render_pushgateway, render_sarif, render_text_with_diff_and_options,
 };
 
 /// Exit code: All evaluated storage entries have status OK.
@@ -463,9 +463,9 @@ pub async fn run_scan(mut args: ScanArgs) -> i32 {
     let mut request = ScanRequest::new(&args.contract_id)
         .with_network(&args.network)
         .with_threshold_config(threshold_config)
-        .with_persistent_symbols(args.key)
-        .with_persistent_xdr_keys(args.key_xdr)
-        .with_persistent_key_exprs(args.key_expr)
+        .with_persistent_symbols(std::mem::take(&mut args.options.key))
+        .with_persistent_xdr_keys(std::mem::take(&mut args.options.key_xdr))
+        .with_persistent_key_exprs(std::mem::take(&mut args.options.key_expr))
         .with_sample_window(args.sample_window);
 
     if let Some(ledger_seconds) = args.ledger_seconds {
@@ -633,13 +633,15 @@ pub async fn run_scan(mut args: ScanArgs) -> i32 {
         },
         "ndjson" => render_ndjson(&report),
         "csv" => render_csv(&report),
+        "html" => Ok(render_html(&report)),
+        "pushgateway" => Ok(render_pushgateway(&report)),
         "sarif" => render_sarif(&report),
         "markdown" => Ok(render_markdown(&report)),
         other => {
             let supported = if cfg!(feature = "parquet") {
-                "text, json, ndjson, csv, parquet, sarif, markdown"
+                "text, json, ndjson, csv, parquet, sarif, markdown, pushgateway, html"
             } else {
-                "text, json, ndjson, csv, sarif, markdown"
+                "text, json, ndjson, csv, sarif, markdown, pushgateway, html"
             };
             eprintln!(
                 "Error: Unsupported format '{}'. Supported formats: {}",
@@ -661,8 +663,8 @@ pub async fn run_scan(mut args: ScanArgs) -> i32 {
                     eprintln!("Error: failed to write --output '{}': {}", path, err);
                     return EXIT_INVALID_ARGS;
                 }
-            } else if format == "csv" {
-                // The CSV writer already terminates every record; avoid a blank line.
+            } else if matches!(format.as_str(), "csv" | "pushgateway") {
+                // These formats already terminate their final line.
                 println!("{}", output.trim_end_matches('\n'));
             } else if format == "ndjson" {
                 if !output.is_empty() {
@@ -705,6 +707,9 @@ pub fn network_passphrase(network: &str) -> &'static str {
 /// Unknown targets without a close match fall through to the normal
 /// "Invalid contract address" handling.
 fn apply_alias(args: &mut ScanArgs) -> Result<(), i32> {
+    resolve_alias(&mut args.contract_id)
+}
+pub(super) fn resolve_alias(target_id: &mut String) -> Result<(), i32> {
     use sentinel_core::domain::alias::{AliasError, AliasRegistry};
 
     #[derive(serde::Deserialize)]
@@ -714,7 +719,7 @@ fn apply_alias(args: &mut ScanArgs) -> Result<(), i32> {
         aliases: std::collections::BTreeMap<String, String>,
     }
 
-    let target = args.contract_id.trim().to_string();
+    let target = target_id.trim().to_string();
     if stellar_strkey::Contract::from_string(&target).is_ok() {
         return Ok(());
     }
@@ -745,7 +750,7 @@ fn apply_alias(args: &mut ScanArgs) -> Result<(), i32> {
 
     match registry.resolve(&target) {
         Ok(contract_id) => {
-            args.contract_id = contract_id;
+            *target_id = contract_id;
             Ok(())
         }
         Err(error @ AliasError::UnknownWithSuggestion { .. }) => {
