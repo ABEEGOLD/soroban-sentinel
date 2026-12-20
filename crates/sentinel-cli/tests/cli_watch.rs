@@ -279,3 +279,57 @@ async fn watch_corrupted_state_file_warns_and_starts_fresh() {
         serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
     assert_eq!(state["version"], 1);
 }
+
+/// A window from `from` to `to` minutes relative to the current UTC time.
+fn window_around_now(from: i64, to: i64) -> String {
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let now = (since_epoch.as_secs() / 60) as i64;
+    let clock = |offset: i64| {
+        let minute = (now + offset).rem_euclid(1_440);
+        format!("{:02}:{:02}", minute / 60, minute % 60)
+    };
+    format!("{}-{}", clock(from), clock(to))
+}
+
+#[tokio::test]
+async fn maintenance_window_suppresses_only_warn_alerts_while_active() {
+    let rpc = mock_fleet().await;
+    let manifest = ManifestFile::new(format!(
+        "[defaults]\nrpc_url = '{}'\n{}{}",
+        rpc.uri(),
+        contract([1; 32], "Warning"),
+        contract([2; 32], "Critical")
+    ));
+    for (window, state, alerts) in [
+        (window_around_now(-60, 60), "active", 1),
+        (window_around_now(120, 180), "inactive", 2),
+    ] {
+        let webhook = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&webhook)
+            .await;
+        let expected = format!("Maintenance window: {state}");
+        manifest
+            .command()
+            .args(["--alert-mattermost", &webhook.uri()])
+            .args(["--maintenance-window", &window, "--suppress-warn-in-window"])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(expected));
+        assert_eq!(webhook.received_requests().await.unwrap().len(), alerts);
+    }
+}
+
+#[test]
+fn maintenance_window_rejects_malformed_ranges() {
+    Command::cargo_bin("sentinel")
+        .unwrap()
+        .arg("watch")
+        .arg(Contract([1; 32]).to_string())
+        .args(["--maintenance-window", "25:00-26:00"])
+        .assert()
+        .code(10);
+}

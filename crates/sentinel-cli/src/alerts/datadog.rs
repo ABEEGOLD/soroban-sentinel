@@ -63,6 +63,8 @@ pub struct DatadogAdapter {
     client: Client,
     /// Maps a stable entry identifier to the last-sent risk state.
     reported: HashMap<String, RiskLevel>,
+    /// When set, `Warn` events are held back; metrics are still published.
+    suppress_warn: bool,
 }
 
 impl DatadogAdapter {
@@ -85,6 +87,7 @@ impl DatadogAdapter {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             reported: HashMap::new(),
+            suppress_warn: false,
         })
     }
 
@@ -106,7 +109,13 @@ impl DatadogAdapter {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             reported: HashMap::new(),
+            suppress_warn: false,
         })
+    }
+
+    /// Holds back `Warn` events (for example during a maintenance window).
+    pub fn set_suppress_warn(&mut self, suppress: bool) {
+        self.suppress_warn = suppress;
     }
 
     /// Publishes TTL gauge metrics and risk-transition events for the given report.
@@ -128,6 +137,11 @@ impl DatadogAdapter {
         for entry in &report.entries {
             let key = entry_key(&report.contract_id, &report.network, &entry.key_identifier);
             let previous = self.reported.get(&key).copied();
+
+            if self.suppress_warn && entry.status == RiskLevel::Warn {
+                // Not recorded, so the event is sent once suppression ends.
+                continue;
+            }
 
             if previous == Some(entry.status) {
                 // No state change – skip to avoid duplicates.
