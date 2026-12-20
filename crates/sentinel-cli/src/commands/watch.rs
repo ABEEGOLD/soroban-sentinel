@@ -1,4 +1,7 @@
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use sentinel_core::{
     AlertMinLevel, HysteresisFilter, HysteresisSnapshot, RiskLevel, StorageEntry, TTLReport,
@@ -20,6 +23,71 @@ use crate::{
     commands::{scan::prepare_scan, EXIT_INVALID_ARGS, EXIT_OK},
     formatters::{render_json, render_text_with_options},
 };
+
+/// A daily UTC window in minutes after midnight, `start` inclusive and `end` exclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MaintenanceWindow {
+    start: u32,
+    end: u32,
+}
+
+impl MaintenanceWindow {
+    fn parse(input: &str) -> Result<Self, String> {
+        let invalid = || {
+            format!(
+                "invalid --maintenance-window '{input}': \
+                 expected HH:MM-HH:MM (UTC) with different start and end"
+            )
+        };
+        let (start, end) = input.split_once('-').ok_or_else(invalid)?;
+        let start = parse_time(start).ok_or_else(invalid)?;
+        let end = parse_time(end).ok_or_else(invalid)?;
+        if start == end {
+            return Err(invalid());
+        }
+        Ok(Self { start, end })
+    }
+
+    fn contains(self, minute: u32) -> bool {
+        if self.start < self.end {
+            (self.start..self.end).contains(&minute)
+        } else {
+            minute >= self.start || minute < self.end
+        }
+    }
+}
+
+fn parse_time(input: &str) -> Option<u32> {
+    let (hours, minutes) = input.split_once(':')?;
+    let two_digits =
+        |part: &str| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_digit());
+    if !two_digits(hours) || !two_digits(minutes) {
+        return None;
+    }
+    let (hours, minutes) = (hours.parse::<u32>().ok()?, minutes.parse::<u32>().ok()?);
+    (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
+}
+
+fn utc_minute_of_day() -> u32 {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    ((seconds % 86_400) / 60) as u32
+}
+
+/// The report and its ledger keys with `Warn` entries removed, for alerting.
+fn without_warn(report: &TTLReport, keys: &[String]) -> (TTLReport, Vec<String>) {
+    let mut filtered = report.clone();
+    let mut filtered_keys = Vec::new();
+    filtered.entries.clear();
+    for (entry, key) in report.entries.iter().zip(keys) {
+        if entry.status != RiskLevel::Warn {
+            filtered.entries.push(entry.clone());
+            filtered_keys.push(key.clone());
+        }
+    }
+    (filtered, filtered_keys)
+}
 
 /// Builds a configured [`MattermostAlertDispatcher`] when `--alert-mattermost` is supplied.
 pub fn build_mattermost_dispatcher(
@@ -197,6 +265,18 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
         eprintln!("Error: --format must be text or json");
         return EXIT_INVALID_ARGS;
     }
+    let window = match args
+        .maintenance_window
+        .as_deref()
+        .map(MaintenanceWindow::parse)
+        .transpose()
+    {
+        Ok(window) => window,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            return EXIT_INVALID_ARGS;
+        }
+    };
     let plan = if let Some(path) = &args.config {
         crate::config::load_manifest(path, args.scan.rpc_url.as_deref()).map(|fleet| {
             (
@@ -337,6 +417,23 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
         iterations += 1;
         let mut succeeded = false;
         let mut summary = Vec::new();
+        let in_window = window.is_some_and(|window| window.contains(utc_minute_of_day()));
+        let suppress_warn = in_window && args.suppress_warn_in_window;
+        if window.is_some() {
+            // stderr keeps JSON output on stdout parseable.
+            eprintln!(
+                "Maintenance window: {}{}",
+                if in_window { "active" } else { "inactive" },
+                if suppress_warn {
+                    " (Warn alerts suppressed)"
+                } else {
+                    ""
+                }
+            );
+        }
+        if let Some(dd) = datadog.as_mut() {
+            dd.set_suppress_warn(suppress_warn);
+        }
         for batch in requests.chunks(8) {
             let mut tasks = tokio::task::JoinSet::new();
             for request in batch.iter().cloned() {
@@ -370,6 +467,11 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
                                 Err(error) => eprintln!("Watch report failed: {error}"),
                             }
                         }
+                        let (alert_report, alert_keys) = if suppress_warn {
+                            without_warn(&report, &keys)
+                        } else {
+                            (report.clone(), keys.clone())
+                        };
                         if let Some(notifier) = &webhook {
                             use sentinel_core::{AlertKind, AlertNotifier};
                             let kind = if args.scan.alert_kind == "discord" {
@@ -383,7 +485,7 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
                                 AlertMinLevel::Warn
                             };
                             let (changes, pending) =
-                                changed_entries(&report, &keys, &mut webhook_seen);
+                                changed_entries(&alert_report, &alert_keys, &mut webhook_seen);
                             if !changes.entries.is_empty() {
                                 if notifier.notify(&changes, kind, min).await.is_ok() {
                                     webhook_seen.extend(pending)
@@ -393,7 +495,9 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
                             }
                         }
                         for dispatcher in &mut dispatchers {
-                            if let Err(error) = dispatcher.observe(&report, &keys).await {
+                            if let Err(error) =
+                                dispatcher.observe(&alert_report, &alert_keys).await
+                            {
                                 eprintln!("Watch notification failed: {error}");
                             }
                         }
@@ -404,7 +508,7 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
                         }
                         if let Some(dispatcher) = mattermost_dispatcher.as_ref() {
                             let (changes, pending) =
-                                changed_entries(&report, &keys, &mut mattermost_seen);
+                                changed_entries(&alert_report, &alert_keys, &mut mattermost_seen);
                             if !changes.entries.is_empty() {
                                 match dispatcher.dispatch(&changes).await {
                                     Ok(_) => mattermost_seen.extend(pending),
@@ -417,8 +521,8 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
                         if let Some(dispatcher) = &telegram_dispatcher {
                             if let Err(error) = dispatch_telegram_report(
                                 dispatcher,
-                                &report,
-                                &keys,
+                                &alert_report,
+                                &alert_keys,
                                 &mut telegram_reported,
                             )
                             .await
@@ -427,12 +531,12 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
                             }
                         }
                         if let Some(teams) = teams.as_mut() {
-                            if let Err(error) = teams.observe(&report).await {
+                            if let Err(error) = teams.observe(&alert_report).await {
                                 eprintln!("Teams notification failed: {error}");
                             }
                         }
                         if args.state_file.is_some() {
-                            for (entry, key) in report.entries.iter().zip(&keys) {
+                            for (entry, key) in alert_report.entries.iter().zip(&alert_keys) {
                                 hysteresis.observe(
                                     &dedup_key(&report.network, &report.contract_id, key),
                                     entry.status,
@@ -501,4 +605,35 @@ fn changed_entries(
         }
     }
     (changes, pending)
+}
+
+#[cfg(test)]
+mod maintenance_window_tests {
+    use super::{parse_time, MaintenanceWindow};
+
+    #[test]
+    fn parses_and_matches_same_day_and_overnight_windows() {
+        let day = MaintenanceWindow::parse("09:00-10:30").unwrap();
+        assert!(day.contains(540) && day.contains(629));
+        assert!(!day.contains(539) && !day.contains(630));
+
+        let night = MaintenanceWindow::parse("23:00-01:00").unwrap();
+        assert!(night.contains(1_380) && night.contains(0) && night.contains(59));
+        assert!(!night.contains(60) && !night.contains(720));
+    }
+
+    #[test]
+    fn rejects_malformed_ranges() {
+        for input in [
+            "",
+            "09:00",
+            "9:00-10:00",
+            "24:00-01:00",
+            "09:60-10:00",
+            "09:00-09:00",
+        ] {
+            assert!(MaintenanceWindow::parse(input).is_err(), "{input}");
+        }
+        assert_eq!(parse_time("+1:00"), None);
+    }
 }

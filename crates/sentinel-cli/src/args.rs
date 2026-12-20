@@ -227,6 +227,12 @@ pub struct WatchArgs {
     /// Seconds between scans
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
     pub interval: u64,
+    /// Daily maintenance window in UTC (start inclusive, end exclusive; may cross midnight)
+    #[arg(long, value_name = "HH:MM-HH:MM")]
+    pub maintenance_window: Option<String>,
+    /// Do not send Warn alerts during the maintenance window
+    #[arg(long, requires = "maintenance_window")]
+    pub suppress_warn_in_window: bool,
     #[arg(long, env = "PAGERDUTY_ROUTING_KEY", hide_env_values = true)]
     pub pagerduty_routing_key: Option<String>,
     #[arg(long, env = "OPSGENIE_API_KEY", hide_env_values = true)]
