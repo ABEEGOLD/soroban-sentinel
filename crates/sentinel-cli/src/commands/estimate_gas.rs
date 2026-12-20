@@ -11,7 +11,10 @@ use stellar_xdr::curr::{LedgerEntryData, LedgerKey, Limits, ReadXdr, WriteXdr};
 
 use crate::{
     args::EstimateGasArgs,
-    commands::scan::{resolve_rpc_url, EXIT_INVALID_ARGS, EXIT_RPC_FAILURE},
+    commands::{
+        inclusion_fee::resolve_inclusion_fee,
+        scan::{resolve_rpc_url, EXIT_INVALID_ARGS, EXIT_RPC_FAILURE},
+    },
 };
 
 const SAFETY_BUFFER_PERCENT: u64 = 15;
@@ -44,6 +47,10 @@ struct EstimateReport {
     estimated_write_bytes: u64,
     recommended_write_bytes: u64,
     estimate_method: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inclusion_fee_percentile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inclusion_fee_stroops: Option<u32>,
     entries: Vec<EntryEstimate>,
 }
 
@@ -131,6 +138,10 @@ pub async fn run_estimate_gas(args: EstimateGasArgs) -> i32 {
     let mut seen = std::collections::HashSet::new();
     targets.retain(|(_, key, _, _)| seen.insert(key.clone()));
     let keys: Vec<String> = targets.iter().map(|(_, key, _, _)| key.clone()).collect();
+    let inclusion_fee_stroops = match &args.fee_percentile {
+        Some(percentile) => Some(resolve_inclusion_fee(&rpc_url, percentile).await),
+        None => None,
+    };
     let client = SorobanRpcClient::new_with_timeout(rpc_url, Duration::from_secs(10));
     let raw_entries = match client.get_ledger_entries(&keys).await {
         Ok(entries) => entries,
@@ -237,6 +248,8 @@ pub async fn run_estimate_gas(args: EstimateGasArgs) -> i32 {
         estimated_write_bytes: write,
         recommended_write_bytes: with_safety_buffer(write),
         estimate_method: "planning heuristic: 75,000 base CPU + 50,000 per footprint entry + 100 per entry-XDR byte; byte counts use canonical XDR",
+        inclusion_fee_percentile: args.fee_percentile,
+        inclusion_fee_stroops,
         entries: estimates,
     };
     if args.format == "json" {
@@ -305,6 +318,12 @@ fn print_text(report: &EstimateReport) {
         report.recommended_read_bytes,
         report.recommended_write_bytes
     );
+    if let (Some(percentile), Some(fee)) = (
+        &report.inclusion_fee_percentile,
+        report.inclusion_fee_stroops,
+    ) {
+        println!("Inclusion fee ({percentile}): {fee} stroops per transaction");
+    }
     println!(
         "CPU is a planning heuristic; simulate the final transaction for protocol-measured limits."
     );
