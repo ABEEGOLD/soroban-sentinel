@@ -6,15 +6,12 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 use sentinel_core::adapters::derive_contract_instance_key;
 use serde_json::{json, Value};
-use assert_cmd::Command;
-use sentinel_core::derive_contract_instance_key;
-use serde_json::Value;
 use stellar_strkey::Contract;
 use stellar_xdr::curr::{
     ContractDataDurability, ContractDataEntry, ContractExecutable, ExtensionPoint, Hash,
     LedgerEntryData, Limits, ScAddress, ScContractInstance, ScVal, WriteXdr,
 };
-use wiremock::matchers::method;
+use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 static NEXT_MANIFEST: AtomicUsize = AtomicUsize::new(0);
@@ -68,13 +65,6 @@ fn instance_entry(id: [u8; 32], ttl: u32) -> Value {
     let xdr = LedgerEntryData::ContractData(ContractDataEntry {
         ext: ExtensionPoint::V0,
         contract: ScAddress::Contract(Hash(id)),
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
-
-fn instance_xdr(contract: [u8; 32]) -> String {
-    LedgerEntryData::ContractData(ContractDataEntry {
-        ext: ExtensionPoint::V0,
-        contract: ScAddress::Contract(Hash(contract)),
         key: ScVal::LedgerKeyContractInstance,
         durability: ContractDataDurability::Persistent,
         val: ScVal::ContractInstance(ScContractInstance {
@@ -167,7 +157,6 @@ fn validates_targets() {
         .arg("watch")
         .assert()
         .failure();
-    .unwrap()
 }
 
 #[tokio::test]
@@ -177,7 +166,7 @@ async fn watch_state_file_prevents_duplicate_alerts_across_restarts() {
     let contract_bytes = [8u8; 32];
     let contract = Contract(contract_bytes).to_string();
     let key = derive_contract_instance_key(&contract_bytes).unwrap();
-    let xdr = instance_xdr(contract_bytes);
+    let xdr = instance_entry(contract_bytes, 1000)["xdr"].clone();
     Mock::given(method("POST"))
         .and(path("/"))
         .respond_with(move |request: &wiremock::Request| {
@@ -242,7 +231,7 @@ async fn watch_corrupted_state_file_warns_and_starts_fresh() {
     let contract_bytes = [8u8; 32];
     let contract = Contract(contract_bytes).to_string();
     let key = derive_contract_instance_key(&contract_bytes).unwrap();
-    let xdr = instance_xdr(contract_bytes);
+    let xdr = instance_entry(contract_bytes, 1000)["xdr"].clone();
     Mock::given(method("POST"))
         .and(path("/"))
         .respond_with(move |request: &wiremock::Request| {

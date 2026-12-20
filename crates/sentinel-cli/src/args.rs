@@ -182,8 +182,6 @@ pub struct WatchArgs {
     #[arg(long, value_name = "PATH")]
     pub config: Option<std::path::PathBuf>,
     #[arg(long,value_parser=clap::value_parser!(u64).range(1..))]
-    pub max_iterations: Option<u64>,
-    #[arg(long,value_parser=clap::value_parser!(u64).range(1..))]
     pub max_consecutive_failures: Option<u64>,
     /// Seconds between scans
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
