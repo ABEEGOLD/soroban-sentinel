@@ -32,6 +32,9 @@ pub enum Commands {
     /// Monitor one contract and notify configured incident providers
     Watch(Box<WatchArgs>),
 
+    /// Validate and dispatch a synthetic test alert
+    AlertTest(AlertTestArgs),
+
     /// Compare the cost of extending contract storage TTL across duration tiers
     CostMatrix(CostMatrixArgs),
 
@@ -115,6 +118,82 @@ impl std::fmt::Debug for WatchArgs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WatchArgs").finish_non_exhaustive()
     }
+}
+
+/// Command-line arguments for `sentinel alert-test`.
+#[derive(Args, Debug, Clone)]
+pub struct AlertTestArgs {
+    /// Generic webhook URL (Slack or Discord payload format)
+    #[arg(long = "webhook-url", visible_alias = "alert-webhook", env = "SENTINEL_ALERT_WEBHOOK", value_name = "URL")]
+    pub webhook_url: Option<String>,
+
+    /// Webhook payload format
+    #[arg(long = "alert-kind", default_value = "slack", value_parser = ["slack", "discord"])]
+    pub alert_kind: String,
+
+    /// Telegram bot API webhook URL
+    #[arg(long = "alert-telegram", visible_alias = "telegram-webhook", env = "SENTINEL_ALERT_TELEGRAM", value_name = "URL")]
+    pub alert_telegram: Option<String>,
+
+    /// Microsoft Teams incoming webhook URL
+    #[arg(long = "alert-teams", visible_alias = "teams-webhook", env = "SENTINEL_ALERT_TEAMS", value_name = "URL")]
+    pub alert_teams: Option<String>,
+
+    /// Mattermost incoming webhook URL
+    #[arg(long = "alert-mattermost", visible_alias = "mattermost-webhook", env = "SENTINEL_ALERT_Mattermost", value_name = "URL")]
+    pub alert_mattermost: Option<String>,
+
+    /// Google Chat incoming webhook URL
+    #[arg(long = "alert-google-chat", visible_alias = "google-chat-webhook", env = "SENTINEL_ALERT_GOOGLE_CHAT", value_name = "URL")]
+    pub alert_google_chat: Option<String>,
+
+    /// Matrix homeserver URL
+    #[arg(long = "alert-matrix-homeserver", visible_alias = "matrix-homeserver", env = "SENTINEL_ALERT_MATRIX_HOMESERVER", value_name = "URL")]
+    pub alert_matrix_homeserver: Option<String>,
+
+    /// Matrix room ID
+    #[arg(long = "alert-matrix-room-id", visible_alias = "matrix-room-id", env = "SENTINEL_ALERT_MATRIX_ROOM_ID", value_name = "ROOM")]
+    pub alert_matrix_room_id: Option<String>,
+
+    /// Matrix access token
+    #[arg(long = "alert-matrix-access-token", visible_alias = "matrix-access-token", env = "SENTINEL_ALERT_MATRIX_ACCESS_TOKEN", hide_env_values = true, value_name = "TOKEN")]
+    pub alert_matrix_access_token: Option<String>,
+
+    /// PagerDuty routing/integration key
+    #[arg(long, env = "PAGERDUTY_ROUTING_KEY", hide_env_values = true, value_name = "KEY")]
+    pub pagerduty_routing_key: Option<String>,
+
+    /// PagerDuty test endpoint override
+    #[arg(long = "pagerduty-endpoint", env = "PAGERDUTY_ENDPOINT", value_name = "URL")]
+    pub pagerduty_endpoint: Option<String>,
+
+    /// Opsgenie API key
+    #[arg(long, env = "OPSGENIE_API_KEY", hide_env_values = true, value_name = "KEY")]
+    pub opsgenie_api_key: Option<String>,
+
+    /// Opsgenie test endpoint override
+    #[arg(long = "opsgenie-endpoint", env = "OPSGENIE_ENDPOINT", value_name = "URL")]
+    pub opsgenie_endpoint: Option<String>,
+
+    /// Datadog API key
+    #[arg(long, env = "DATADOG_API_KEY", hide_env_values = true, value_name = "KEY")]
+    pub datadog_api_key: Option<String>,
+
+    /// Datadog intake site
+    #[arg(long, default_value = "datadoghq.com", value_name = "SITE", value_parser = ["datadoghq.com", "datadoghq.eu"])]
+    pub datadog_site: String,
+
+    /// Datadog test endpoint override
+    #[arg(long = "datadog-endpoint", env = "DATADOG_ENDPOINT", value_name = "URL")]
+    pub datadog_endpoint: Option<String>,
+
+    /// Validate channels and print payloads without sending requests
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Output format
+    #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+    pub format: String,
 }
 
 /// Command-line arguments for forecast.

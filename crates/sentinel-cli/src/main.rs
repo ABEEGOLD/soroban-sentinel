@@ -89,6 +89,7 @@ async fn main() {
         Commands::DiffNetworks(args) => commands::run_diff_networks(args).await,
         Commands::Doctor(args) => commands::doctor::run_doctor(args).await,
         Commands::Watch(args) => commands::watch::run_watch(*args).await,
+        Commands::AlertTest(args) => commands::run_alert_test(args).await,
         Commands::Forecast(args) => commands::run_forecast(args).await,
     };
 
