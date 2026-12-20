@@ -93,11 +93,21 @@ pub struct DoctorArgs {
 pub struct WatchArgs {
     #[command(flatten)]
     pub scan: ScanArgs,
+    /// Manifest containing per-contract and default alert routes
+    #[arg(long = "config", value_name = "PATH")]
+    pub config: Option<std::path::PathBuf>,
     /// Seconds between scans
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
     pub interval: u64,
     #[arg(long, env = "PAGERDUTY_ROUTING_KEY", hide_env_values = true)]
     pub pagerduty_routing_key: Option<String>,
+    /// PagerDuty endpoint override (useful for compatible event integrations)
+    #[arg(
+        long = "pagerduty-endpoint",
+        env = "PAGERDUTY_ENDPOINT",
+        value_name = "URL"
+    )]
+    pub pagerduty_endpoint: Option<String>,
     #[arg(long, env = "OPSGENIE_API_KEY", hide_env_values = true)]
     pub opsgenie_api_key: Option<String>,
     /// Datadog API key for metrics and events submission

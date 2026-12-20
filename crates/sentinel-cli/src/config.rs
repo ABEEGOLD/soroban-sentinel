@@ -32,6 +32,7 @@ struct Defaults {
     #[serde(alias = "threshold")]
     warning_threshold: Option<u32>,
     critical_threshold: Option<u32>,
+    alert_routes: Option<AlertRoute>,
 }
 
 #[derive(Deserialize)]
@@ -46,15 +47,45 @@ struct Contract {
     #[serde(alias = "threshold")]
     warning_threshold: Option<u32>,
     critical_threshold: Option<u32>,
+    alert_routes: Option<Vec<AlertRoute>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AlertLevel {
+    Warn,
+    Critical,
+    Archived,
+}
+
+impl AlertLevel {
+    pub fn includes(self, status: sentinel_core::RiskLevel) -> bool {
+        use sentinel_core::RiskLevel;
+
+        match self {
+            Self::Warn => status >= RiskLevel::Warn,
+            Self::Critical => status >= RiskLevel::Critical,
+            Self::Archived => status == RiskLevel::Archived,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertRoute {
+    pub min_level: AlertLevel,
+    pub channels: Vec<String>,
 }
 
 pub struct ManifestScan {
     pub rpc_url: String,
+    pub default_alert_routes: Option<Vec<AlertRoute>>,
     pub contracts: Vec<ContractScan>,
 }
 
 pub struct ContractScan {
     pub name: Option<String>,
+    pub alert_routes: Option<Vec<AlertRoute>>,
     pub request: ScanRequest,
 }
 
@@ -101,6 +132,7 @@ fn parse_manifest(bytes: &[u8], rpc_env: Option<&str>) -> Result<ManifestScan, S
         .unwrap_or(DEFAULT_WARNING_LEDGERS);
     resolve_threshold_config(warning, defaults.critical_threshold)
         .map_err(|error| format!("defaults: {error}"))?;
+    validate_alert_route(defaults.alert_routes.as_ref(), "defaults.alert_routes")?;
 
     let contracts = raw
         .contracts
@@ -120,6 +152,7 @@ fn parse_manifest(bytes: &[u8], rpc_env: Option<&str>) -> Result<ManifestScan, S
                     contract.warning_threshold.unwrap_or(warning),
                     contract.critical_threshold.or(defaults.critical_threshold),
                 )?;
+                validate_alert_routes(contract.alert_routes.as_deref(), "contracts.alert_routes")?;
                 for key in &contract.keys {
                     derive_persistent_symbol_key(&id, key)
                         .map_err(|error| format!("keys entry {key:?}: {error}"))?;
@@ -130,6 +163,7 @@ fn parse_manifest(bytes: &[u8], rpc_env: Option<&str>) -> Result<ManifestScan, S
                 }
                 Ok(ContractScan {
                     name: contract.name,
+                    alert_routes: contract.alert_routes,
                     request: ScanRequest::new(contract.id)
                         .with_network(network)
                         .with_threshold_config(thresholds)
@@ -141,7 +175,44 @@ fn parse_manifest(bytes: &[u8], rpc_env: Option<&str>) -> Result<ManifestScan, S
         })
         .collect::<Result<_, _>>()?;
 
-    Ok(ManifestScan { rpc_url, contracts })
+    Ok(ManifestScan {
+        rpc_url,
+        default_alert_routes: defaults.alert_routes.map(|route| vec![route]),
+        contracts,
+    })
+}
+
+fn validate_alert_routes(routes: Option<&[AlertRoute]>, field: &str) -> Result<(), String> {
+    let Some(routes) = routes else {
+        return Ok(());
+    };
+    for (index, route) in routes.iter().enumerate() {
+        let label = format!("{field}[{}]", index + 1);
+        validate_alert_route(Some(route), &label)?;
+    }
+    Ok(())
+}
+
+fn validate_alert_route(route: Option<&AlertRoute>, field: &str) -> Result<(), String> {
+    let Some(route) = route else {
+        return Ok(());
+    };
+    if route.channels.is_empty() {
+        return Err(format!(
+            "{field}.channels must contain at least one channel"
+        ));
+    }
+    for channel in &route.channels {
+        if !matches!(
+            channel.as_str(),
+            "slack" | "discord" | "pagerduty" | "opsgenie" | "datadog"
+        ) {
+            return Err(format!(
+                "{field}.channels contains an unsupported channel; use a channel name, not a URL or credential"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -208,5 +279,34 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.contains("unknown field"), "{error}");
+    }
+
+    #[test]
+    fn alert_routes_parse_and_reject_unknown_or_secret_values() {
+        let input = format!(
+            "[defaults]\n[defaults.alert_routes]\nmin_level = 'critical'\nchannels = ['slack', 'pagerduty']\n\n[[contracts]]\nid = '{ID}'\n[[contracts.alert_routes]]\nmin_level = 'warn'\nchannels = ['slack']\n"
+        );
+        let manifest = parse_manifest(input.as_bytes(), None).unwrap();
+        assert_eq!(
+            manifest.default_alert_routes.as_ref().unwrap()[0].channels,
+            ["slack", "pagerduty"]
+        );
+        assert_eq!(
+            manifest.contracts[0].alert_routes.as_ref().unwrap()[0].min_level,
+            AlertLevel::Warn
+        );
+
+        for channel in [
+            "unknown",
+            "https://hooks.example.invalid/token",
+            "xoxb-secret",
+        ] {
+            let input = format!(
+                "[[contracts]]\nid = '{ID}'\n[[contracts.alert_routes]]\nmin_level = 'warn'\nchannels = ['{channel}']\n"
+            );
+            let error = parse_manifest(input.as_bytes(), None).err().unwrap();
+            assert!(error.contains("channel name"), "{error}");
+            assert!(!error.contains(channel), "{error}");
+        }
     }
 }
