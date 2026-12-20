@@ -197,14 +197,49 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
         eprintln!("Error: --format must be text or json");
         return EXIT_INVALID_ARGS;
     }
-    if let Err(error) = sentinel_core::parse_contract_id(&args.scan.contract_id) {
-        eprintln!("Error: {error}");
-        return EXIT_INVALID_ARGS;
-    }
-    let (usecase, request) = match prepare_scan(&args.scan) {
-        Ok(value) => value,
-        Err(error) => {
-            eprintln!("Error: {error}");
+    let plan = if let Some(path) = &args.config {
+        crate::config::load_manifest(path, args.scan.rpc_url.as_deref()).map(|fleet| {
+            (
+                sentinel_core::usecases::ScanContractUseCase::new(
+                    sentinel_core::adapters::SorobanRpcClient::new(fleet.rpc_url),
+                ),
+                fleet
+                    .contracts
+                    .into_iter()
+                    .map(|contract| contract.request)
+                    .collect::<Vec<_>>(),
+            )
+        })
+    } else {
+        let contract_id = args.contract_id.clone().unwrap_or_default();
+        sentinel_core::parse_contract_id(&contract_id)
+            .map_err(|e| e.to_string())
+            .and_then(|_| {
+                prepare_scan(&crate::args::ScanArgs {
+                    contract_id,
+                    options: args.scan.clone(),
+                })
+            })
+            .map(|(scan, request)| (scan, vec![request]))
+    };
+    let (scan, requests) = match plan {
+        Ok(plan) => plan,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return EXIT_INVALID_ARGS;
+        }
+    };
+    let scan = std::sync::Arc::new(scan);
+    let webhook = match args
+        .scan
+        .alert_webhook
+        .as_deref()
+        .map(sentinel_core::WebhookAlertNotifier::new)
+        .transpose()
+    {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("Error: {e}");
             return EXIT_INVALID_ARGS;
         }
     };
@@ -293,89 +328,177 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
         .iter()
         .map(|(k, v)| (k.clone(), *v))
         .collect();
-    let mut iteration: u64 = 0;
+    let mut webhook_seen = telegram_reported.clone();
+    let mut mattermost_seen = telegram_reported.clone();
 
+    let mut iterations = 0;
+    let mut failures = 0;
     loop {
-        iteration += 1;
-        match usecase.execute_with_keys(request.clone()).await {
-            Ok((report, keys)) => {
-                let output = if format == "json" {
-                    render_json(&report)
-                } else {
-                    Ok(render_text_with_options(&report, args.scan.no_color))
-                };
-                match output {
-                    Ok(output) => println!("{output}"),
-                    Err(error) => eprintln!("Watch report failed: {error}"),
-                }
-                // With persisted state, an already-reported breach must not
-                // re-fire alerts after a restart.
-                let has_new_alert = report.entries.iter().zip(&keys).any(|(entry, key)| {
-                    entry.status != RiskLevel::Ok
-                        && !hysteresis.already_reported(
-                            &dedup_key(&report.network, &report.contract_id, key),
-                            entry.status,
-                        )
+        iterations += 1;
+        let mut succeeded = false;
+        let mut summary = Vec::new();
+        for batch in requests.chunks(8) {
+            let mut tasks = tokio::task::JoinSet::new();
+            for request in batch.iter().cloned() {
+                let scan = scan.clone();
+                tasks.spawn(async move {
+                    let id = request.contract_id_strkey.clone();
+                    (id, scan.execute_with_keys(request).await)
                 });
-                let dispatch_alerts = args.state_file.is_none() || has_new_alert;
-                if dispatch_alerts {
-                    for dispatcher in &mut dispatchers {
-                        if let Err(error) = dispatcher.observe(&report, &keys).await {
-                            eprintln!("Watch notification failed: {error}");
+            }
+            while let Some(result) = tasks.join_next().await {
+                let (id, result) = match result {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("Watch task failed: {e}");
+                        continue;
+                    }
+                };
+                match result {
+                    Ok((report, keys)) => {
+                        succeeded = true;
+                        if args.config.is_some() && format == "json" {
+                            summary.push(serde_json::json!(report));
+                        } else {
+                            let output = if format == "json" {
+                                render_json(&report)
+                            } else {
+                                Ok(render_text_with_options(&report, args.scan.no_color))
+                            };
+                            match output {
+                                Ok(output) => println!("{output}"),
+                                Err(error) => eprintln!("Watch report failed: {error}"),
+                            }
+                        }
+                        if let Some(notifier) = &webhook {
+                            use sentinel_core::{AlertKind, AlertNotifier};
+                            let kind = if args.scan.alert_kind == "discord" {
+                                AlertKind::Discord
+                            } else {
+                                AlertKind::Slack
+                            };
+                            let min = if args.scan.alert_min_level == "critical" {
+                                AlertMinLevel::Critical
+                            } else {
+                                AlertMinLevel::Warn
+                            };
+                            let (changes, pending) =
+                                changed_entries(&report, &keys, &mut webhook_seen);
+                            if !changes.entries.is_empty() {
+                                if notifier.notify(&changes, kind, min).await.is_ok() {
+                                    webhook_seen.extend(pending)
+                                } else {
+                                    eprintln!("Watch webhook notification failed")
+                                }
+                            }
+                        }
+                        for dispatcher in &mut dispatchers {
+                            if let Err(error) = dispatcher.observe(&report, &keys).await {
+                                eprintln!("Watch notification failed: {error}");
+                            }
+                        }
+                        if let Some(dd) = datadog.as_mut() {
+                            if let Err(error) = dd.observe(&report).await {
+                                eprintln!("Datadog notification failed: {error}");
+                            }
+                        }
+                        if let Some(dispatcher) = mattermost_dispatcher.as_ref() {
+                            let (changes, pending) =
+                                changed_entries(&report, &keys, &mut mattermost_seen);
+                            if !changes.entries.is_empty() {
+                                match dispatcher.dispatch(&changes).await {
+                                    Ok(_) => mattermost_seen.extend(pending),
+                                    Err(error) => {
+                                        eprintln!("Watch Mattermost notification failed: {error}");
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(dispatcher) = &telegram_dispatcher {
+                            if let Err(error) = dispatch_telegram_report(
+                                dispatcher,
+                                &report,
+                                &keys,
+                                &mut telegram_reported,
+                            )
+                            .await
+                            {
+                                eprintln!("Watch Telegram notification failed: {error}");
+                            }
+                        }
+                        if let Some(teams) = teams.as_mut() {
+                            if let Err(error) = teams.observe(&report).await {
+                                eprintln!("Teams notification failed: {error}");
+                            }
+                        }
+                        if args.state_file.is_some() {
+                            for (entry, key) in report.entries.iter().zip(&keys) {
+                                hysteresis.observe(
+                                    &dedup_key(&report.network, &report.contract_id, key),
+                                    entry.status,
+                                );
+                            }
                         }
                     }
-                    if let Some(dd) = datadog.as_mut() {
-                        if let Err(error) = dd.observe(&report).await {
-                            eprintln!("Datadog notification failed: {error}");
-                        }
-                    }
-                    if let Some(dispatcher) = mattermost_dispatcher.as_ref() {
-                        if let Err(error) = dispatcher.dispatch(&report).await {
-                            eprintln!("Watch Mattermost notification failed: {error}");
-                        }
-                    }
-                    if let Some(dispatcher) = &telegram_dispatcher {
-                        if let Err(error) = dispatch_telegram_report(
-                            dispatcher,
-                            &report,
-                            &keys,
-                            &mut telegram_reported,
-                        )
-                        .await
+                    Err(error) => {
+                        eprintln!("Watch scan failed for {id}: {error}");
+                        if args.config.is_none()
+                            && matches!(
+                                error,
+                                sentinel_core::SentinelError::InvalidXdrKey(_)
+                                    | sentinel_core::SentinelError::InvalidContractAddress(_)
+                            )
                         {
-                            eprintln!("Watch Telegram notification failed: {error}");
+                            return EXIT_INVALID_ARGS;
                         }
-                    }
-                    if let Some(teams) = teams.as_mut() {
-                        if let Err(error) = teams.observe(&report).await {
-                            eprintln!("Teams notification failed: {error}");
-                        }
-                    }
-                }
-                for (entry, key) in report.entries.iter().zip(&keys) {
-                    hysteresis.observe(
-                        &dedup_key(&report.network, &report.contract_id, key),
-                        entry.status,
-                    );
-                }
-                if let Some(path) = &args.state_file {
-                    if let Err(error) = save_hysteresis_state(path, &hysteresis) {
-                        eprintln!("Warning: could not persist watch state: {error}");
+                        summary
+                            .push(serde_json::json!({"contract_id":id,"error":error.to_string()}));
                     }
                 }
             }
-            Err(
-                error @ (sentinel_core::SentinelError::InvalidXdrKey(_)
-                | sentinel_core::SentinelError::InvalidContractAddress(_)),
-            ) => {
-                eprintln!("Error: {error}");
-                return EXIT_INVALID_ARGS;
-            }
-            Err(error) => eprintln!("Watch scan failed: {error}"),
         }
-        if args.max_iterations.is_some_and(|max| iteration >= max) {
-            return EXIT_OK;
+        if let Some(path) = &args.state_file {
+            if let Err(error) = save_hysteresis_state(path, &hysteresis) {
+                eprintln!("Warning: could not persist watch state: {error}");
+            }
+        }
+        if args.config.is_some() && format == "json" {
+            println!("{}", serde_json::json!({"contracts":summary}));
+        }
+        failures = if succeeded { 0 } else { failures + 1 };
+        if args
+            .max_consecutive_failures
+            .is_some_and(|max| failures >= max)
+        {
+            return super::EXIT_RPC_FAILURE;
+        }
+        if args.max_iterations == Some(iterations) {
+            return if succeeded {
+                EXIT_OK
+            } else {
+                super::EXIT_RPC_FAILURE
+            };
         }
         tokio::time::sleep(Duration::from_secs(args.interval)).await;
     }
+}
+
+fn changed_entries(
+    report: &TTLReport,
+    keys: &[String],
+    seen: &mut HashMap<String, RiskLevel>,
+) -> (TTLReport, HashMap<String, RiskLevel>) {
+    let mut changes = report.clone();
+    let mut pending = HashMap::new();
+    changes.entries.clear();
+    for (entry, key) in report.entries.iter().zip(keys) {
+        let id = dedup_key(&report.network, &report.contract_id, key);
+        if entry.status == RiskLevel::Ok {
+            seen.remove(&id);
+        } else if seen.get(&id) != Some(&entry.status) {
+            changes.entries.push(entry.clone());
+            pending.insert(id, entry.status);
+        }
+    }
+    (changes, pending)
 }
