@@ -208,6 +208,9 @@ pub struct EstimateGasArgs {
     pub key_expr: Vec<String>,
     #[arg(long, default_value = "text", value_parser = ["text", "json"])]
     pub format: String,
+    /// Use this getFeeStats percentile as the inclusion fee
+    #[arg(long, value_name = "PERCENTILE", value_parser = ["p50", "p90", "p99"])]
+    pub fee_percentile: Option<String>,
 }
 
 // Avoid Debug implementations that print provider credentials.
@@ -912,6 +915,10 @@ pub struct BumpArgs {
     /// Maximum total fee; required for submission.
     #[arg(long, value_name = "STROOPS")]
     pub max_fee: Option<u64>,
+
+    /// Use this getFeeStats percentile as the inclusion fee
+    #[arg(long, value_name = "PERCENTILE", value_parser = ["p50", "p90", "p99"])]
+    pub fee_percentile: Option<String>,
 
     /// Submit the signed transaction instead of dry-run only.
     #[arg(long)]

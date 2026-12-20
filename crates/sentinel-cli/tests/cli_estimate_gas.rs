@@ -107,3 +107,60 @@ async fn estimate_gas_reports_json_and_table_using_mock_testnet_footprint() {
         .stdout(predicate::str::contains("Recommended with 15% buffer"))
         .stdout(predicate::str::contains("planning heuristic"));
 }
+
+#[tokio::test]
+async fn estimate_gas_reports_the_requested_fee_percentile_or_falls_back() {
+    let contract_id = [13u8; 32];
+    let contract = stellar_strkey::Contract(contract_id).to_string();
+    let key_xdr = derive_contract_instance_key(&contract_id).unwrap();
+    let entry_xdr = instance_xdr(contract_id);
+
+    for (stats_available, percentile, expected) in
+        [(true, "p50", 120), (true, "p99", 9000), (false, "p99", 100)]
+    {
+        let server = MockServer::start().await;
+        let key = key_xdr.clone();
+        let entry = entry_xdr.clone();
+        Mock::given(method("POST"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let mut response = match body["method"].as_str().unwrap() {
+                    "getFeeStats" if stats_available => serde_json::json!({"result": {
+                        "sorobanInclusionFee": {"p50": "120", "p90": "450", "p99": "9000"}
+                    }}),
+                    "getFeeStats" => serde_json::json!({
+                        "error": {"code": -32601, "message": "method not found"}
+                    }),
+                    _ => serde_json::json!({"result": {"latestLedger": 100, "entries": [{
+                        "key": key, "xdr": entry,
+                        "liveUntilLedgerSeq": 500, "lastModifiedLedgerSeq": 90
+                    }]}}),
+                };
+                response["jsonrpc"] = serde_json::json!("2.0");
+                response["id"] = body["id"].clone();
+                ResponseTemplate::new(200).set_body_json(response)
+            })
+            .mount(&server)
+            .await;
+
+        let output = Command::cargo_bin("sentinel")
+            .unwrap()
+            .args(["estimate-gas", &contract, "--extend-by", "5000"])
+            .args(["--rpc-url", &server.uri(), "--format", "json"])
+            .args(["--fee-percentile", percentile])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["inclusion_fee_percentile"], percentile);
+        assert_eq!(json["inclusion_fee_stroops"], expected);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).contains("getFeeStats is unavailable"),
+            !stats_available
+        );
+    }
+}

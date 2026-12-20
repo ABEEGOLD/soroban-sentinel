@@ -526,6 +526,27 @@ impl SorobanRpcClient {
             .await
     }
 
+    /// Fetch one Soroban inclusion fee percentile (for example `p99`), in stroops.
+    pub async fn get_inclusion_fee(&self, percentile: &str) -> SentinelResult<u64> {
+        let result: serde_json::Value = self
+            .send_rpc_request("getFeeStats", serde_json::json!({}))
+            .await?;
+        result
+            .get("sorobanInclusionFee")
+            .or_else(|| result.get("inclusionFee"))
+            .and_then(|stats| stats.get(percentile))
+            .and_then(|value| {
+                value
+                    .as_u64()
+                    .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
+            })
+            .ok_or_else(|| {
+                SentinelError::SerializationError(format!(
+                    "getFeeStats response omitted a valid {percentile} percentile"
+                ))
+            })
+    }
+
     /// Fetch Soroban inclusion fee percentiles from the network fee oracle.
     pub async fn get_fee_stats(&self) -> SentinelResult<FeePercentiles> {
         let result: serde_json::Value = self

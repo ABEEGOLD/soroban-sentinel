@@ -11,6 +11,7 @@ pub mod diff_networks;
 pub mod estimate_gas;
 pub mod forecast;
 pub mod generate_docker;
+pub mod inclusion_fee;
 pub mod init;
 pub mod key_diff;
 pub mod keys;
